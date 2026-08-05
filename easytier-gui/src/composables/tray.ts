@@ -5,7 +5,7 @@ import pkg from '~/../package.json'
 
 const DEFAULT_TRAY_NAME = 'main'
 
-async function toggleVisibility() {
+export async function toggleVisibility() {
   if (await getCurrentWindow().isVisible()) {
     await getCurrentWindow().hide()
   }
@@ -76,6 +76,14 @@ export async function MenuItemShow(text: string) {
   })
 }
 
+export async function MenuItemAction(id: string, text: string, action: () => void | Promise<void>) {
+  return await MenuItem.new({
+    id,
+    text,
+    action,
+  })
+}
+
 export async function setTrayMenu(items: (MenuItem | PredefinedMenuItem)[] | undefined = undefined) {
   const tray = await useTray()
   if (!tray)
@@ -91,15 +99,27 @@ export async function setTrayRunState(isRunning: boolean = false) {
   const tray = await useTray()
   if (!tray)
     return
-  tray.setIcon(isRunning ? 'icons/icon-inactive.ico' : 'icons/icon.ico')
+  // Prefer png when available; ico works cross-platform via Tauri asset resolver
+  try {
+    await tray.setIcon(isRunning ? 'icons/icon-inactive.ico' : 'icons/icon.ico')
+  }
+  catch (e) {
+    console.warn('Failed to update tray icon', e)
+  }
 }
 
 export async function setTrayTooltip(tooltip: string) {
-  if (tooltip) {
-    const tray = await useTray()
-    if (!tray)
-      return
-    tray.setTooltip(`EasyTier\n${pkg.version}\n${tooltip}`)
-    tray.setTitle(`EasyTier\n${pkg.version}\n${tooltip}`)
+  const tray = await useTray()
+  if (!tray)
+    return
+  const text = tooltip
+    ? `EasyTier\n${pkg.version}\n${tooltip}`
+    : `EasyTier\n${pkg.version}`
+  await tray.setTooltip(text)
+  try {
+    await tray.setTitle(text)
+  }
+  catch {
+    // setTitle is mainly meaningful on macOS menubar apps
   }
 }
