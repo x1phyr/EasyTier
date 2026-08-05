@@ -11,7 +11,7 @@ import { open } from '@tauri-apps/plugin-shell'
 import { exit } from '@tauri-apps/plugin-process'
 import { I18nUtils, RemoteManagement, Utils } from "easytier-frontend-lib"
 import type { MenuItem } from 'primevue/menuitem'
-import { MenuItemDock, MenuItemExit, MenuItemShow, setTrayMenu, useTray } from '~/composables/tray'
+import { MenuItemDock, MenuItemExit, MenuItemLightweight, MenuItemShow, setTrayMenu, useTray } from '~/composables/tray'
 import { GUIRemoteClient } from '~/modules/api'
 
 import { useToast, useConfirm } from 'primevue'
@@ -30,6 +30,13 @@ const isModeSaving = ref(false)
 const manualDisconnect = ref(false)
 const windowVisible = ref(true)
 const dockVisible = ref(true)
+const lightweightActive = ref(false)
+const windowPrefs = ref({
+  enable_auto_lightweight: false,
+  auto_lightweight_minutes: 1,
+  enable_silent_start: false,
+  locale: 'cn',
+})
 const pauseAutoRefresh = computed(() => isModeSaving.value || !windowVisible.value)
 
 const configServerDialogVisible = ref(false)
@@ -38,6 +45,10 @@ const configServerConnected = ref(false)
 async function refreshTrayMenu() {
   const items: (TrayMenuItem | PredefinedMenuItem)[] = [
     await MenuItemShow(t('tray.show')),
+    await MenuItemLightweight(
+      lightweightActive.value ? t('tray.exit_lightweight') : t('tray.enter_lightweight'),
+      !lightweightActive.value,
+    ),
   ]
   if (type() === 'macos') {
     items.push(await MenuItemDock(
@@ -51,6 +62,23 @@ async function refreshTrayMenu() {
 
 async function toggleDockVisibility() {
   await invoke('set_dock_visibility', { visible: !dockVisible.value })
+}
+
+async function toggleLightweightFromUi() {
+  if (lightweightActive.value)
+    await invoke('exit_lightweight_mode_cmd')
+  else
+    await invoke('entry_lightweight_mode_cmd')
+}
+
+async function persistWindowPrefs(patch: Partial<typeof windowPrefs.value> = {}) {
+  const next = {
+    ...windowPrefs.value,
+    ...patch,
+    locale: locale.value === 'en' ? 'en' : 'cn',
+  }
+  windowPrefs.value = next
+  await invoke('set_window_prefs', { prefs: next })
 }
 
 async function openModeDialog() {
@@ -272,6 +300,9 @@ onMounted(async () => {
   try {
     windowVisible.value = await getCurrentWindow().isVisible()
     dockVisible.value = await invoke<boolean>('get_dock_visibility')
+    lightweightActive.value = await invoke<boolean>('is_lightweight_mode')
+    windowPrefs.value = await invoke('get_window_prefs')
+    await invoke('set_gui_locale', { locale: locale.value === 'en' ? 'en' : 'cn' })
   }
   catch (e) {
     console.warn('Failed to read initial window/dock visibility', e)
@@ -284,6 +315,11 @@ onMounted(async () => {
     dockVisible.value = event.payload
     refreshTrayMenu()
   })
+  const unlistenLightweight = await listen<boolean>('lightweight_mode_changed', (event) => {
+    lightweightActive.value = event.payload
+    windowVisible.value = !event.payload
+    refreshTrayMenu()
+  })
 
   window.setTimeout(async () => {
     await refreshTrayMenu()
@@ -292,6 +328,7 @@ onMounted(async () => {
   onUnmounted(() => {
     unlistenVisibility()
     unlistenDock()
+    unlistenLightweight()
   })
 })
 
@@ -346,8 +383,36 @@ const setting_menu_items: Ref<MenuItem[]> = ref([
     icon: 'pi pi-language',
     command: async () => {
       await I18nUtils.loadLanguageAsync((locale.value === 'en' ? 'cn' : 'en'))
+      await invoke('set_gui_locale', { locale: locale.value === 'en' ? 'en' : 'cn' })
+      await persistWindowPrefs()
       await refreshTrayMenu()
     },
+  },
+  {
+    label: () => lightweightActive.value ? t('tray.exit_lightweight') : t('tray.enter_lightweight'),
+    icon: 'pi pi-bolt',
+    command: toggleLightweightFromUi,
+    visible: () => type() !== 'android',
+  },
+  {
+    label: () => `${t('lightweight.auto')}${windowPrefs.value.enable_auto_lightweight ? ' ✓' : ''}`,
+    icon: 'pi pi-clock',
+    command: async () => {
+      await persistWindowPrefs({
+        enable_auto_lightweight: !windowPrefs.value.enable_auto_lightweight,
+      })
+    },
+    visible: () => type() !== 'android',
+  },
+  {
+    label: () => `${t('lightweight.silent_start')}${windowPrefs.value.enable_silent_start ? ' ✓' : ''}`,
+    icon: 'pi pi-eye-slash',
+    command: async () => {
+      await persistWindowPrefs({
+        enable_silent_start: !windowPrefs.value.enable_silent_start,
+      })
+    },
+    visible: () => type() !== 'android',
   },
   {
     label: () => dockVisible.value ? t('hide_dock_icon') : t('show_dock_icon'),

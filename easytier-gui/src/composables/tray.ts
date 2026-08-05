@@ -103,6 +103,19 @@ export async function MenuItemDock(text: string, visible: boolean) {
   })
 }
 
+export async function MenuItemLightweight(text: string, enter: boolean) {
+  return await MenuItem.new({
+    id: enter ? 'lw_enter' : 'lw_show',
+    text,
+    action: async () => {
+      if (enter)
+        await invoke('entry_lightweight_mode_cmd')
+      else
+        await invoke('exit_lightweight_mode_cmd')
+    },
+  })
+}
+
 export async function setTrayMenu(items: (MenuItem | PredefinedMenuItem)[] | undefined = undefined) {
   const tray = await useTray()
   if (!tray)

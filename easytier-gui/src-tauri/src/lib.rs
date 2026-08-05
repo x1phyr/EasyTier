@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod elevate;
+mod lightweight;
 
 use anyhow::Context;
 use easytier::proto::api::manage::{
@@ -97,8 +98,7 @@ fn easytier_version() -> Result<String, String> {
     Ok(easytier::VERSION.to_string())
 }
 
-#[tauri::command]
-fn set_dock_visibility(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
+pub(crate) fn set_dock_visibility_inner(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
     let previous = DOCK_VISIBLE.swap(visible, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
@@ -119,12 +119,17 @@ fn set_dock_visibility(app: tauri::AppHandle, visible: bool) -> Result<(), Strin
 }
 
 #[tauri::command]
+fn set_dock_visibility(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
+    set_dock_visibility_inner(app, visible)
+}
+
+#[tauri::command]
 fn get_dock_visibility() -> bool {
     DOCK_VISIBLE.load(Ordering::Relaxed)
 }
 
 #[cfg(not(target_os = "android"))]
-fn show_main_window_inner(app: &AppHandle) {
+pub(crate) fn show_existing_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -140,17 +145,32 @@ fn show_main_window_inner(app: &AppHandle) {
 }
 
 #[cfg(not(target_os = "android"))]
+fn show_main_window_inner(app: &AppHandle) {
+    lightweight::cancel_auto_lightweight_timer();
+    if lightweight::is_in_lightweight_mode() || app.get_webview_window("main").is_none() {
+        let _ = lightweight::exit_lightweight_mode(app.clone());
+        return;
+    }
+    show_existing_main_window(app);
+}
+
+#[cfg(not(target_os = "android"))]
 fn hide_main_window_inner(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
         // Prefer tray / menubar residency: hide Dock when the window is dismissed.
-        let _ = set_dock_visibility(app.clone(), false);
+        let _ = set_dock_visibility_inner(app.clone(), false);
         emit_window_visibility(app, false);
+        lightweight::schedule_auto_lightweight(app.clone());
     }
 }
 
 #[cfg(not(target_os = "android"))]
 fn toggle_main_window_inner(app: &AppHandle) {
+    if lightweight::is_in_lightweight_mode() || app.get_webview_window("main").is_none() {
+        let _ = lightweight::exit_lightweight_mode(app.clone());
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let visible = window.is_visible().unwrap_or_default();
         let minimized = window.is_minimized().unwrap_or_default();
@@ -1236,7 +1256,12 @@ pub fn run_gui() -> std::process::ExitCode {
                 .icon_as_template(true)
                 .build(app)?;
 
+            lightweight::init_on_startup(app.handle());
+
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            lightweight::handle_tray_menu_event(app, event.id().as_ref());
         })
         .invoke_handler(tauri::generate_handler![
             parse_network_config,
@@ -1251,6 +1276,12 @@ pub fn run_gui() -> std::process::ExitCode {
             show_main_window,
             hide_main_window,
             toggle_main_window,
+            lightweight::is_lightweight_mode,
+            lightweight::entry_lightweight_mode_cmd,
+            lightweight::exit_lightweight_mode_cmd,
+            lightweight::get_window_prefs,
+            lightweight::set_window_prefs,
+            lightweight::set_gui_locale,
             list_network_instance_ids,
             remove_network_instance,
             update_network_config_state,
@@ -1287,12 +1318,28 @@ pub fn run_gui() -> std::process::ExitCode {
                     }
                 }
             }
+            #[cfg(not(target_os = "android"))]
+            tauri::WindowEvent::Focused(true) => {
+                lightweight::cancel_auto_lightweight_timer();
+            }
             _ => {}
         })
         .build(tauri::generate_context!())
         .unwrap();
 
-    app.run(|_app, _event| {});
+    app.run(|_app_handle, event| {
+        #[cfg(not(target_os = "android"))]
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+            // Keep process alive for tray / lightweight mode when the last window is gone.
+            if code.is_none() {
+                api.prevent_exit();
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = event;
+        }
+    });
 
     std::process::ExitCode::SUCCESS
 }

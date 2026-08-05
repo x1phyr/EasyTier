@@ -201,6 +201,13 @@ dhcp_experimental_warning: 实验性警告！使用DHCP时如果组网环境中�
 tray:
   show: 显示 / 隐藏
   exit: 退出
+  enter_lightweight: 进入轻量模式
+  exit_lightweight: 退出轻量模式
+
+lightweight:
+  auto: 关闭窗口后自动进入轻量模式
+  silent_start: 静默启动（不打开界面）
+  minutes: 自动进入轻量模式的等待分钟数
 
 about:
   title: 关于
