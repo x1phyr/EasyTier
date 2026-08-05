@@ -201,6 +201,13 @@ dhcp_experimental_warning: Experimental warning! if there is an IP conflict in t
 tray:
   show: Show / Hide
   exit: Exit
+  enter_lightweight: Enter Lightweight Mode
+  exit_lightweight: Exit Lightweight Mode
+
+lightweight:
+  auto: Auto enter lightweight after closing window
+  silent_start: Silent start (no window)
+  minutes: Minutes before auto lightweight
 
 about:
   title: About

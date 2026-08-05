@@ -3,12 +3,15 @@
 import { type } from '@tauri-apps/plugin-os'
 
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import type { MenuItem as TrayMenuItem, PredefinedMenuItem } from '@tauri-apps/api/menu'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { open } from '@tauri-apps/plugin-shell'
 import { exit } from '@tauri-apps/plugin-process'
 import { I18nUtils, RemoteManagement, Utils } from "easytier-frontend-lib"
 import type { MenuItem } from 'primevue/menuitem'
-import { useTray } from '~/composables/tray'
+import { MenuItemDock, MenuItemExit, MenuItemLightweight, MenuItemShow, setTrayMenu, useTray } from '~/composables/tray'
 import { GUIRemoteClient } from '~/modules/api'
 
 import { useToast, useConfirm } from 'primevue'
@@ -25,9 +28,58 @@ const currentMode = ref<Mode>({ mode: 'normal' })
 const editingMode = ref<Mode>({ mode: 'normal' })
 const isModeSaving = ref(false)
 const manualDisconnect = ref(false)
+const windowVisible = ref(true)
+const dockVisible = ref(true)
+const lightweightActive = ref(false)
+const windowPrefs = ref({
+  enable_auto_lightweight: false,
+  auto_lightweight_minutes: 1,
+  enable_silent_start: false,
+  locale: 'cn',
+})
+const pauseAutoRefresh = computed(() => isModeSaving.value || !windowVisible.value)
 
 const configServerDialogVisible = ref(false)
 const configServerConnected = ref(false)
+
+async function refreshTrayMenu() {
+  const items: (TrayMenuItem | PredefinedMenuItem)[] = [
+    await MenuItemShow(t('tray.show')),
+    await MenuItemLightweight(
+      lightweightActive.value ? t('tray.exit_lightweight') : t('tray.enter_lightweight'),
+      !lightweightActive.value,
+    ),
+  ]
+  if (type() === 'macos') {
+    items.push(await MenuItemDock(
+      dockVisible.value ? t('hide_dock_icon') : t('show_dock_icon'),
+      !dockVisible.value,
+    ))
+  }
+  items.push(await MenuItemExit(t('tray.exit')))
+  await setTrayMenu(items)
+}
+
+async function toggleDockVisibility() {
+  await invoke('set_dock_visibility', { visible: !dockVisible.value })
+}
+
+async function toggleLightweightFromUi() {
+  if (lightweightActive.value)
+    await invoke('exit_lightweight_mode_cmd')
+  else
+    await invoke('entry_lightweight_mode_cmd')
+}
+
+async function persistWindowPrefs(patch: Partial<typeof windowPrefs.value> = {}) {
+  const next = {
+    ...windowPrefs.value,
+    ...patch,
+    locale: locale.value === 'en' ? 'en' : 'cn',
+  }
+  windowPrefs.value = next
+  await invoke('set_window_prefs', { prefs: next })
+}
 
 async function openModeDialog() {
   editingMode.value = JSON.parse(JSON.stringify(loadMode()))
@@ -225,6 +277,8 @@ watch(clientRunning, async (newVal, oldVal) => {
 onMounted(async () => {
   clientRunning.value = await isClientRunning().catch(() => false)
   const timer = setInterval(async () => {
+    if (!windowVisible.value)
+      return
     try {
       clientRunning.value = await isClientRunning()
     } catch (e) {
@@ -243,12 +297,39 @@ async function reconnectClient() {
 }
 
 onMounted(async () => {
+  try {
+    windowVisible.value = await getCurrentWindow().isVisible()
+    dockVisible.value = await invoke<boolean>('get_dock_visibility')
+    lightweightActive.value = await invoke<boolean>('is_lightweight_mode')
+    windowPrefs.value = await invoke('get_window_prefs')
+    await invoke('set_gui_locale', { locale: locale.value === 'en' ? 'en' : 'cn' })
+  }
+  catch (e) {
+    console.warn('Failed to read initial window/dock visibility', e)
+  }
+
+  const unlistenVisibility = await listen<boolean>('window_visibility_changed', (event) => {
+    windowVisible.value = event.payload
+  })
+  const unlistenDock = await listen<boolean>('dock_visibility_changed', (event) => {
+    dockVisible.value = event.payload
+    refreshTrayMenu()
+  })
+  const unlistenLightweight = await listen<boolean>('lightweight_mode_changed', (event) => {
+    lightweightActive.value = event.payload
+    windowVisible.value = !event.payload
+    refreshTrayMenu()
+  })
+
   window.setTimeout(async () => {
-    await setTrayMenu([
-      await MenuItemShow(t('tray.show')),
-      await MenuItemExit(t('tray.exit')),
-    ])
+    await refreshTrayMenu()
   }, 1000)
+
+  onUnmounted(() => {
+    unlistenVisibility()
+    unlistenDock()
+    unlistenLightweight()
+  })
 })
 
 let current_log_level = 'off'
@@ -302,11 +383,42 @@ const setting_menu_items: Ref<MenuItem[]> = ref([
     icon: 'pi pi-language',
     command: async () => {
       await I18nUtils.loadLanguageAsync((locale.value === 'en' ? 'cn' : 'en'))
-      await setTrayMenu([
-        await MenuItemShow(t('tray.show')),
-        await MenuItemExit(t('tray.exit')),
-      ])
+      await invoke('set_gui_locale', { locale: locale.value === 'en' ? 'en' : 'cn' })
+      await persistWindowPrefs()
+      await refreshTrayMenu()
     },
+  },
+  {
+    label: () => lightweightActive.value ? t('tray.exit_lightweight') : t('tray.enter_lightweight'),
+    icon: 'pi pi-bolt',
+    command: toggleLightweightFromUi,
+    visible: () => type() !== 'android',
+  },
+  {
+    label: () => `${t('lightweight.auto')}${windowPrefs.value.enable_auto_lightweight ? ' ✓' : ''}`,
+    icon: 'pi pi-clock',
+    command: async () => {
+      await persistWindowPrefs({
+        enable_auto_lightweight: !windowPrefs.value.enable_auto_lightweight,
+      })
+    },
+    visible: () => type() !== 'android',
+  },
+  {
+    label: () => `${t('lightweight.silent_start')}${windowPrefs.value.enable_silent_start ? ' ✓' : ''}`,
+    icon: 'pi pi-eye-slash',
+    command: async () => {
+      await persistWindowPrefs({
+        enable_silent_start: !windowPrefs.value.enable_silent_start,
+      })
+    },
+    visible: () => type() !== 'android',
+  },
+  {
+    label: () => dockVisible.value ? t('hide_dock_icon') : t('show_dock_icon'),
+    icon: 'pi pi-eye',
+    command: toggleDockVisibility,
+    visible: () => type() === 'macos',
   },
   {
     label: () => `${t('mode.switch_mode')}: ${t('mode.' + currentMode.value.mode)}`,
@@ -400,9 +512,13 @@ async function onConfigServerSave() {
 }
 onMounted(() => {
   const timer = setInterval(async () => {
-    if (currentMode.value.mode !== 'normal') return;
-    if (!currentMode.value.config_server_url) return;
-    configServerConnected.value = await isWebClientConnected();
+    if (!windowVisible.value)
+      return
+    if (currentMode.value.mode !== 'normal')
+      return
+    if (!currentMode.value.config_server_url)
+      return
+    configServerConnected.value = await isWebClientConnected()
   }, 1000)
 
   onUnmounted(() => {
@@ -452,7 +568,7 @@ const configServerConnectionStatus = computed(() => {
     <Menu ref="log_menu" :model="log_menu_items_popup" :popup="true" />
 
     <RemoteManagement v-if="clientRunning" class="flex-1 overflow-y-auto" :api="remoteClient"
-      :pause-auto-refresh="isModeSaving" v-model:instance-id="instanceId" />
+      :pause-auto-refresh="pauseAutoRefresh" v-model:instance-id="instanceId" />
     <div v-else class="empty-state flex-1 flex flex-col items-center py-12">
       <i class="pi pi-server text-5xl text-secondary mb-4 opacity-50"></i>
       <div class="text-xl text-center font-medium mb-3">{{ t('client.not_running') }}
