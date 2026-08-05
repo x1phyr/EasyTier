@@ -201,6 +201,23 @@ dhcp_experimental_warning: Experimental warning! if there is an IP conflict in t
 tray:
   show: Show / Hide
   exit: Exit
+  connect: Connect
+  disconnect: Disconnect
+  open_full: Open Full UI
+  switch_light: Switch to Light Mode
+  switch_full: Switch to Full Mode
+
+light:
+  subtitle: Lightweight connect mode
+  connect: Connect
+  disconnect: Disconnect
+  open_full: Full UI
+  status: Status
+  disconnected: Not connected
+  no_ip: No virtual IP yet
+  switch_to_light: Light Mode
+  switch_to_full: Full Mode
+  profile: UI Mode
 
 about:
   title: About

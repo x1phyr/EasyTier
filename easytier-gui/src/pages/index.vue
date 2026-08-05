@@ -6,14 +6,19 @@ import { invoke } from '@tauri-apps/api/core'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { open } from '@tauri-apps/plugin-shell'
 import { exit } from '@tauri-apps/plugin-process'
+import { LogicalSize } from '@tauri-apps/api/dpi'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { PredefinedMenuItem } from '@tauri-apps/api/menu'
 import { I18nUtils, RemoteManagement, Utils } from "easytier-frontend-lib"
 import type { MenuItem } from 'primevue/menuitem'
-import { useTray } from '~/composables/tray'
+import { MenuItemAction, MenuItemExit, MenuItemShow, setTrayMenu, setTrayRunState, setTrayTooltip, useTray } from '~/composables/tray'
 import { GUIRemoteClient } from '~/modules/api'
 
 import { useToast, useConfirm } from 'primevue'
 import { loadMode, saveMode, WebClientConfig, type Mode } from '~/composables/mode'
 import { saveLastNetworkInstanceId, loadLastNetworkInstanceId } from '~/composables/config'
+import { loadUiProfile, saveUiProfile, type UiProfile } from '~/composables/uiProfile'
+import LightConnect from '~/components/LightConnect.vue'
 import ModeSwitcher from '~/components/ModeSwitcher.vue'
 import { getServiceStatus } from '~/composables/backend'
 
@@ -25,6 +30,47 @@ const currentMode = ref<Mode>({ mode: 'normal' })
 const editingMode = ref<Mode>({ mode: 'normal' })
 const isModeSaving = ref(false)
 const manualDisconnect = ref(false)
+const uiProfile = ref<UiProfile>(loadUiProfile())
+const lightConnectRef = ref<InstanceType<typeof LightConnect> | null>(null)
+const lightNetworkRunning = ref(false)
+const lightStatusDetail = ref('')
+const lightNetworkName = ref('')
+
+const WINDOW_SIZE = {
+  full: { width: 800, height: 600 },
+  light: { width: 420, height: 560 },
+} as const
+
+async function applyWindowSize(profile: UiProfile) {
+  try {
+    const size = WINDOW_SIZE[profile]
+    await getCurrentWindow().setSize(new LogicalSize(size.width, size.height))
+  }
+  catch (e) {
+    console.warn('Failed to resize window for UI profile', e)
+  }
+}
+
+async function switchUiProfile(profile: UiProfile) {
+  uiProfile.value = profile
+  saveUiProfile(profile)
+  await applyWindowSize(profile)
+  await refreshTrayMenu()
+  if (profile === 'light') {
+    await getCurrentWindow().show()
+    await getCurrentWindow().setFocus()
+  }
+}
+
+function onLightRunningChange(running: boolean, networkName: string, detail: string) {
+  lightNetworkRunning.value = running
+  lightNetworkName.value = networkName
+  lightStatusDetail.value = detail
+  void setTrayRunState(running)
+  void setTrayTooltip(running
+    ? `${networkName}\n${detail}`
+    : (detail || t('light.disconnected')))
+}
 
 const configServerDialogVisible = ref(false)
 const configServerConnected = ref(false)
@@ -189,13 +235,51 @@ async function initWithMode(mode: Mode) {
   clientRunning.value = await isClientRunning()
 }
 
-onMounted(() => {
+onMounted(async () => {
   currentMode.value = loadMode()
+  uiProfile.value = loadUiProfile()
+  await applyWindowSize(uiProfile.value)
   initWithMode(currentMode.value);
 });
 
 useTray(true)
 let toast = useToast();
+
+async function refreshTrayMenu() {
+  const items = [
+    await MenuItemShow(t('tray.show')),
+    await PredefinedMenuItem.new({ item: 'Separator' }),
+  ]
+
+  if (uiProfile.value === 'light') {
+    if (lightNetworkRunning.value) {
+      items.push(await MenuItemAction('tray-disconnect', t('tray.disconnect'), async () => {
+        await lightConnectRef.value?.disconnect()
+      }))
+    }
+    else {
+      items.push(await MenuItemAction('tray-connect', t('tray.connect'), async () => {
+        await lightConnectRef.value?.connect()
+      }))
+    }
+    items.push(await MenuItemAction('tray-open-full', t('tray.open_full'), async () => {
+      await switchUiProfile('full')
+    }))
+  }
+  else {
+    items.push(await MenuItemAction('tray-switch-light', t('tray.switch_light'), async () => {
+      await switchUiProfile('light')
+    }))
+  }
+
+  items.push(await PredefinedMenuItem.new({ item: 'Separator' }))
+  items.push(await MenuItemExit(t('tray.exit')))
+  await setTrayMenu(items)
+}
+
+watch([uiProfile, lightNetworkRunning, locale], () => {
+  void refreshTrayMenu()
+})
 
 const remoteClient = computed(() => new GUIRemoteClient());
 const instanceId = ref<string | undefined>(undefined);
@@ -222,6 +306,31 @@ watch(clientRunning, async (newVal, oldVal) => {
   }
 })
 
+// Keep tray status fresh in full mode as well
+onMounted(() => {
+  const timer = setInterval(async () => {
+    if (uiProfile.value !== 'full' || !clientRunning.value || !instanceId.value)
+      return
+    try {
+      const info = await remoteClient.value.get_network_info(instanceId.value)
+      const running = !!info?.running
+      const ip = info?.my_node_info?.virtual_ipv4
+        ? Utils.ipv4InetToString(info.my_node_info.virtual_ipv4)
+        : ''
+      const peers = info?.peers?.length ?? info?.peer_route_pairs?.length ?? 0
+      const detail = running
+        ? `${ip && ip !== 'undefined' ? ip : t('light.no_ip')} · ${t('peer_count')}: ${peers}`
+        : t('light.disconnected')
+      await setTrayRunState(running)
+      await setTrayTooltip(detail)
+    }
+    catch {
+      // ignore transient RPC errors
+    }
+  }, 3000)
+  onUnmounted(() => clearInterval(timer))
+})
+
 onMounted(async () => {
   clientRunning.value = await isClientRunning().catch(() => false)
   const timer = setInterval(async () => {
@@ -244,10 +353,7 @@ async function reconnectClient() {
 
 onMounted(async () => {
   window.setTimeout(async () => {
-    await setTrayMenu([
-      await MenuItemShow(t('tray.show')),
-      await MenuItemExit(t('tray.exit')),
-    ])
+    await refreshTrayMenu()
   }, 1000)
 })
 
@@ -302,11 +408,16 @@ const setting_menu_items: Ref<MenuItem[]> = ref([
     icon: 'pi pi-language',
     command: async () => {
       await I18nUtils.loadLanguageAsync((locale.value === 'en' ? 'cn' : 'en'))
-      await setTrayMenu([
-        await MenuItemShow(t('tray.show')),
-        await MenuItemExit(t('tray.exit')),
-      ])
+      await refreshTrayMenu()
     },
+  },
+  {
+    label: () => uiProfile.value === 'light' ? t('light.switch_to_full') : t('light.switch_to_light'),
+    icon: 'pi pi-desktop',
+    command: async () => {
+      await switchUiProfile(uiProfile.value === 'light' ? 'full' : 'light')
+    },
+    visible: () => type() !== 'android',
   },
   {
     label: () => `${t('mode.switch_mode')}: ${t('mode.' + currentMode.value.mode)}`,
@@ -451,15 +562,26 @@ const configServerConnectionStatus = computed(() => {
 
     <Menu ref="log_menu" :model="log_menu_items_popup" :popup="true" />
 
-    <RemoteManagement v-if="clientRunning" class="flex-1 overflow-y-auto" :api="remoteClient"
-      :pause-auto-refresh="isModeSaving" v-model:instance-id="instanceId" />
-    <div v-else class="empty-state flex-1 flex flex-col items-center py-12">
-      <i class="pi pi-server text-5xl text-secondary mb-4 opacity-50"></i>
-      <div class="text-xl text-center font-medium mb-3">{{ t('client.not_running') }}
+    <LightConnect
+      v-if="uiProfile === 'light'"
+      ref="lightConnectRef"
+      class="flex-1 overflow-y-auto"
+      :api="remoteClient"
+      :client-running="clientRunning"
+      @open-full="switchUiProfile('full')"
+      @running-change="onLightRunningChange"
+    />
+    <template v-else>
+      <RemoteManagement v-if="clientRunning" class="flex-1 overflow-y-auto" :api="remoteClient"
+        :pause-auto-refresh="isModeSaving" v-model:instance-id="instanceId" />
+      <div v-else class="empty-state flex-1 flex flex-col items-center py-12">
+        <i class="pi pi-server text-5xl text-secondary mb-4 opacity-50"></i>
+        <div class="text-xl text-center font-medium mb-3">{{ t('client.not_running') }}
+        </div>
+        <Button @click="reconnectClient" :loading="isModeSaving" :label="t('client.retry')" icon="pi pi-replay"
+          iconPos="left" />
       </div>
-      <Button @click="reconnectClient" :loading="isModeSaving" :label="t('client.retry')" icon="pi pi-replay"
-        iconPos="left" />
-    </div>
+    </template>
 
     <Menubar :model="setting_menu_items" breakpoint="795px">
       <template #item="{ item, props }">
