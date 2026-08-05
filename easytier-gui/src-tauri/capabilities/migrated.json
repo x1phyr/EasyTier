@@ -35,6 +35,7 @@
     "core:tray:allow-set-icon-as-template",
     "core:tray:allow-set-show-menu-on-left-click",
     "core:tray:allow-set-tooltip",
+    "positioner:default",
     "vpnservice:allow-ping",
     "vpnservice:allow-prepare-vpn",
     "vpnservice:allow-start-vpn",

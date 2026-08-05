@@ -27,7 +27,9 @@ use easytier::{
     utils::{self},
 };
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use uuid::Uuid;
 
@@ -35,6 +37,22 @@ use tauri::{AppHandle, Emitter, Manager as _};
 
 #[cfg(not(target_os = "android"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+/// Whether the macOS Dock icon / Regular activation policy is enabled.
+static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
+/// Soft clock used to ignore blur-to-hide right after showing the window.
+static LAST_SHOW_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn emit_window_visibility(app: &AppHandle, visible: bool) {
+    let _ = app.emit("window_visibility_changed", visible);
+}
 
 static INSTANCE_MANAGER: once_cell::sync::Lazy<RwLock<Option<Arc<NetworkInstanceManager>>>> =
     once_cell::sync::Lazy::new(|| RwLock::new(None));
@@ -81,18 +99,95 @@ fn easytier_version() -> Result<String, String> {
 
 #[tauri::command]
 fn set_dock_visibility(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
+    let previous = DOCK_VISIBLE.swap(visible, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
-        use tauri::ActivationPolicy;
-        app.set_activation_policy(if visible {
-            ActivationPolicy::Regular
-        } else {
-            ActivationPolicy::Accessory
-        })
-        .map_err(|e| e.to_string())?;
+        if previous != visible {
+            use tauri::ActivationPolicy;
+            app.set_activation_policy(if visible {
+                ActivationPolicy::Regular
+            } else {
+                ActivationPolicy::Accessory
+            })
+            .map_err(|e| e.to_string())?;
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (app, visible);
+    if previous != visible {
+        let _ = app.emit("dock_visibility_changed", visible);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_dock_visibility() -> bool {
+    DOCK_VISIBLE.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "android"))]
+fn show_main_window_inner(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            use tauri_plugin_positioner::{Position, WindowExt};
+            let _ = window.move_window(Position::TrayCenter);
+        }
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        LAST_SHOW_AT_MS.store(now_ms(), Ordering::Relaxed);
+        emit_window_visibility(app, true);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn hide_main_window_inner(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+        // Prefer tray / menubar residency: hide Dock when the window is dismissed.
+        let _ = set_dock_visibility(app.clone(), false);
+        emit_window_visibility(app, false);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn toggle_main_window_inner(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let visible = window.is_visible().unwrap_or_default();
+        let minimized = window.is_minimized().unwrap_or_default();
+        let focused = window.is_focused().unwrap_or_default();
+        let should_show = !visible || minimized || !focused;
+        if should_show {
+            show_main_window_inner(app);
+        } else {
+            hide_main_window_inner(app);
+        }
+    }
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    show_main_window_inner(&app);
+    #[cfg(target_os = "android")]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    hide_main_window_inner(&app);
+    #[cfg(target_os = "android")]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_main_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    toggle_main_window_inner(&app);
+    #[cfg(target_os = "android")]
+    let _ = app;
     Ok(())
 }
 
@@ -519,31 +614,6 @@ async fn get_log_dir_path(app: tauri::AppHandle) -> Result<String, String> {
     }
 }
 
-#[cfg(not(target_os = "android"))]
-fn toggle_window_visibility(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let visible = window.is_visible().unwrap_or_default();
-        let minimized = window.is_minimized().unwrap_or_default();
-        let focused = window.is_focused().unwrap_or_default();
-
-        let should_show = !visible || minimized || !focused;
-        if should_show {
-            if !visible {
-                let _ = window.show();
-            }
-            if minimized {
-                let _ = window.unminimize();
-            }
-            if !focused {
-                let _ = window.set_focus();
-            }
-            let _ = set_dock_visibility(app.clone(), true);
-        } else {
-            let _ = window.hide();
-            let _ = set_dock_visibility(app.clone(), false);
-        }
-    }
-}
 
 fn get_exe_path() -> String {
     if let Ok(appimage_path) = std::env::var("APPIMAGE") {
@@ -1107,12 +1177,7 @@ pub fn run_gui() -> std::process::ExitCode {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            app.webview_windows()
-                .values()
-                .next()
-                .expect("Sorry, no window found")
-                .set_focus()
-                .expect("Can't Bring Window to Focus");
+            show_main_window_inner(app);
         }));
     }
 
@@ -1122,6 +1187,11 @@ pub fn run_gui() -> std::process::ExitCode {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_vpnservice::init());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_positioner::init());
+    }
 
     let app = builder
         .setup(|app| {
@@ -1148,14 +1218,16 @@ pub fn run_gui() -> std::process::ExitCode {
             let _tray_menu = TrayIconBuilder::with_id("main")
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
+
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        toggle_window_visibility(app);
+                        toggle_main_window_inner(tray.app_handle());
                     }
                 })
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
@@ -1175,6 +1247,10 @@ pub fn run_gui() -> std::process::ExitCode {
             set_tun_fd,
             easytier_version,
             set_dock_visibility,
+            get_dock_visibility,
+            show_main_window,
+            hide_main_window,
+            toggle_main_window,
             list_network_instance_ids,
             remove_network_instance,
             update_network_config_state,
@@ -1192,12 +1268,24 @@ pub fn run_gui() -> std::process::ExitCode {
             is_web_client_connected,
             get_log_dir_path,
         ])
-        .on_window_event(|_win, event| match event {
+        .on_window_event(|win, event| match event {
             #[cfg(not(target_os = "android"))]
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                let _ = _win.hide();
-                let _ = set_dock_visibility(_win.app_handle().clone(), false);
+                hide_main_window_inner(win.app_handle());
                 api.prevent_close();
+            }
+            // Menubar-style: when Dock is hidden, dismiss the window on blur.
+            #[cfg(target_os = "macos")]
+            tauri::WindowEvent::Focused(false) => {
+                if !DOCK_VISIBLE.load(Ordering::Relaxed)
+                    && now_ms().saturating_sub(LAST_SHOW_AT_MS.load(Ordering::Relaxed)) >= 400
+                {
+                    if let Some(window) = win.app_handle().get_webview_window("main") {
+                        if window.is_visible().unwrap_or(false) {
+                            hide_main_window_inner(win.app_handle());
+                        }
+                    }
+                }
             }
             _ => {}
         })
