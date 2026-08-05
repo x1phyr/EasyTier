@@ -7,7 +7,9 @@
 export {}
 declare global {
   const EffectScope: typeof import('vue')['EffectScope']
+  const MenuItemDock: typeof import('./composables/tray')['MenuItemDock']
   const MenuItemExit: typeof import('./composables/tray')['MenuItemExit']
+  const MenuItemLightweight: typeof import('./composables/tray')['MenuItemLightweight']
   const MenuItemShow: typeof import('./composables/tray')['MenuItemShow']
   const acceptHMRUpdate: typeof import('pinia')['acceptHMRUpdate']
   const collectNetworkInfo: typeof import('./composables/backend')['collectNetworkInfo']
@@ -131,7 +133,9 @@ declare module 'vue' {
   interface GlobalComponents {}
   interface ComponentCustomProperties {
     readonly EffectScope: UnwrapRef<typeof import('vue')['EffectScope']>
+    readonly MenuItemDock: UnwrapRef<typeof import('./composables/tray')['MenuItemDock']>
     readonly MenuItemExit: UnwrapRef<typeof import('./composables/tray')['MenuItemExit']>
+    readonly MenuItemLightweight: UnwrapRef<typeof import('./composables/tray')['MenuItemLightweight']>
     readonly MenuItemShow: UnwrapRef<typeof import('./composables/tray')['MenuItemShow']>
     readonly acceptHMRUpdate: UnwrapRef<typeof import('pinia')['acceptHMRUpdate']>
     readonly collectNetworkInfo: UnwrapRef<typeof import('./composables/backend')['collectNetworkInfo']>

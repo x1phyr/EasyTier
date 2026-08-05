@@ -47,6 +47,20 @@ static SILENT_START: AtomicBool = AtomicBool::new(false);
 static LOCALE_CN: AtomicBool = AtomicBool::new(true);
 #[cfg(not(target_os = "android"))]
 static CANCEL_TX: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
+#[cfg(not(target_os = "android"))]
+static ALLOW_WINDOW_CLOSE: AtomicBool = AtomicBool::new(false);
+
+/// Whether CloseRequested should actually close (lightweight teardown).
+pub fn allow_window_close() -> bool {
+    #[cfg(not(target_os = "android"))]
+    {
+        ALLOW_WINDOW_CLOSE.load(Ordering::SeqCst) || is_in_lightweight_mode()
+    }
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -168,9 +182,44 @@ pub fn apply_lightweight_tray_menu(app: &AppHandle) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "android"))]
+fn main_window_url() -> WebviewUrl {
+    // Match the initial window from tauri.conf:
+    // - production / `tauri build` enables `custom-protocol` and embeds `frontendDist`
+    // - `tauri dev` / plain debug builds load Vite at `devUrl`
+    if cfg!(feature = "custom-protocol") {
+        WebviewUrl::App("/".into())
+    } else {
+        WebviewUrl::External(
+            url::Url::parse("http://127.0.0.1:1420/").expect("valid vite preview url"),
+        )
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn create_main_window(app: &AppHandle) -> Result<(), String> {
-    if app.get_webview_window("main").is_some() {
-        return Ok(());
+    if let Some(existing) = app.get_webview_window("main") {
+        // A zombie/tiny window left by a failed teardown cannot be reused.
+        let size_ok = existing
+            .inner_size()
+            .map(|s| s.width >= 200 && s.height >= 200)
+            .unwrap_or(false);
+        if size_ok {
+            eprintln!(
+                "[lightweight] main window already present (visible={:?}), reusing",
+                existing.is_visible()
+            );
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+        eprintln!("[lightweight] replacing broken residual main window");
+        ALLOW_WINDOW_CLOSE.store(true, Ordering::SeqCst);
+        let _ = existing.destroy();
+        ALLOW_WINDOW_CLOSE.store(false, Ordering::SeqCst);
+        if app.get_webview_window("main").is_some() {
+            return Err("could not clear residual main window".into());
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -178,21 +227,66 @@ pub fn create_main_window(app: &AppHandle) -> Result<(), String> {
         let _ = crate::set_dock_visibility_inner(app.clone(), true);
     }
 
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("/".into()))
+    eprintln!(
+        "[lightweight] creating main window url={}",
+        if cfg!(feature = "custom-protocol") {
+            "app:///"
+        } else {
+            "http://127.0.0.1:1420/"
+        }
+    );
+
+    let window = WebviewWindowBuilder::new(app, "main", main_window_url())
         .title("easytier-gui")
         .inner_size(800.0, 600.0)
+        .center()
+        .visible(true)
+        .focused(true)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            eprintln!("[lightweight] WebviewWindowBuilder failed: {e}");
+            e.to_string()
+        })?;
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    eprintln!("[lightweight] main window created ok");
     Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn destroy_main_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("main") {
-        window.destroy().map_err(|e| e.to_string())?;
-    }
-    let _ = crate::set_dock_visibility_inner(app.clone(), false);
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+
+    eprintln!("[lightweight] requesting main window close");
+    ALLOW_WINDOW_CLOSE.store(true, Ordering::SeqCst);
+    // Must not block the main thread here — CloseRequested/Destroyed need the
+    // event loop. Completion is handled in `on_main_window_destroyed`.
+    window.close().map_err(|e| {
+        ALLOW_WINDOW_CLOSE.store(false, Ordering::SeqCst);
+        e.to_string()
+    })?;
     Ok(())
+}
+
+/// Called from the global window event hook when the main window is gone.
+pub fn on_main_window_destroyed(app: &AppHandle) {
+    #[cfg(not(target_os = "android"))]
+    {
+        ALLOW_WINDOW_CLOSE.store(false, Ordering::SeqCst);
+        let _ = crate::set_dock_visibility_inner(app.clone(), false);
+        if is_in_lightweight_mode() {
+            eprintln!("[lightweight] main window destroyed, applying tray menu");
+            let _ = apply_lightweight_tray_menu(app);
+            emit_lightweight(app, true);
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+    }
 }
 
 pub fn cancel_auto_lightweight_timer() {
@@ -254,9 +348,23 @@ pub fn entry_lightweight_mode(app: AppHandle) -> Result<(), String> {
         }
         set_state(LightweightState::In);
         cancel_auto_lightweight_timer();
-        destroy_main_window(&app)?;
-        apply_lightweight_tray_menu(&app)?;
-        emit_lightweight(&app, true);
+
+        if app.get_webview_window("main").is_none() {
+            let _ = apply_lightweight_tray_menu(&app);
+            emit_lightweight(&app, true);
+            return Ok(());
+        }
+
+        let app_clone = app.clone();
+        app.run_on_main_thread(move || {
+            if let Err(e) = destroy_main_window(&app_clone) {
+                eprintln!("[lightweight] close request failed: {e}");
+                set_state(LightweightState::Normal);
+                ALLOW_WINDOW_CLOSE.store(false, Ordering::SeqCst);
+            }
+            // Tray/menu + event emit continue in `on_main_window_destroyed`.
+        })
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -282,10 +390,25 @@ pub fn exit_lightweight_mode(app: AppHandle) -> Result<(), String> {
 
         set_state(LightweightState::Exiting);
         cancel_auto_lightweight_timer();
-        create_main_window(&app)?;
-        crate::show_existing_main_window(&app);
-        set_state(LightweightState::Normal);
-        emit_lightweight(&app, false);
+
+        // Defer creation to the main loop. Creating a WebviewWindow inside a tray
+        // callback is unreliable on GTK / WebKitGTK.
+        let app_clone = app.clone();
+        app.run_on_main_thread(move || {
+            match create_main_window(&app_clone) {
+                Ok(()) => {
+                    set_state(LightweightState::Normal);
+                    emit_lightweight(&app_clone, false);
+                }
+                Err(e) => {
+                    eprintln!("[lightweight] exit failed: {e}");
+                    set_state(LightweightState::In);
+                    let _ = apply_lightweight_tray_menu(&app_clone);
+                    let _ = app_clone.emit("lightweight_error", e);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 }

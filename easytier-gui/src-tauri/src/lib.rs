@@ -1302,6 +1302,9 @@ pub fn run_gui() -> std::process::ExitCode {
         .on_window_event(|win, event| match event {
             #[cfg(not(target_os = "android"))]
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                if lightweight::allow_window_close() {
+                    return;
+                }
                 hide_main_window_inner(win.app_handle());
                 api.prevent_close();
             }
@@ -1321,6 +1324,12 @@ pub fn run_gui() -> std::process::ExitCode {
             #[cfg(not(target_os = "android"))]
             tauri::WindowEvent::Focused(true) => {
                 lightweight::cancel_auto_lightweight_timer();
+            }
+            #[cfg(not(target_os = "android"))]
+            tauri::WindowEvent::Destroyed => {
+                if win.label() == "main" {
+                    lightweight::on_main_window_destroyed(win.app_handle());
+                }
             }
             _ => {}
         })
